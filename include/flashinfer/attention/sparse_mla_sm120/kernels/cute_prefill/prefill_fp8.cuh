@@ -6,6 +6,7 @@
 
 #include "../../arch/barrier.cuh"
 #include "common.cuh"
+#include "../dsv41_fp8/convert.cuh"
 namespace flashinfer::sparse_mla_sm120::cute_prefill::integrated {
 // CTA: one query token, up to 32 heads, 64 sparse candidates/tile, 512 features.
 // All heads of this query use the same candidate indices. Head ranges below are
@@ -39,6 +40,28 @@ using MicroLayout =
 using MicroTransposed =
     decltype(composition(Swizzle<3, 4, 3>{}, Layout<Shape<_128, _64>, Stride<_1, _128>>{}));
 
+// Mixed inline pages expose contiguous 288-byte rows. Convert exactly
+// the active 32-feature group using SG's E2M1/E4M3 to E4M3/UE8M0 rule.
+__device__ __forceinline__ void load_fp4_group(const Params& p, int id, int group,
+                                                uint8_t* dst_lo, uint8_t* dst_hi, uint8_t* scale) {
+  if (id < 0) {
+    *reinterpret_cast<uint4*>(dst_lo) = make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(dst_hi) = make_uint4(0, 0, 0, 0);
+    *scale = 0;
+    return;
+  }
+  using Format = Dsv41Fp4InlineLayout;
+  const auto* row = p.extra_kv + size_t(id) * p.extra_stride;
+  const auto packed = *reinterpret_cast<const uint4*>(row + group * sizeof(uint4));
+  const auto scales =
+      *reinterpret_cast<const uint16_t*>(row + Format::DATA_BYTES + group * sizeof(uint16_t));
+  alignas(16) uint4 converted[2];
+  requantize_e2m1_e4m3_g16_to_e4m3_ue8m0_g32(
+      packed, scales, reinterpret_cast<uint8_t*>(converted), scale);
+  *reinterpret_cast<uint4*>(dst_lo) = converted[0];
+  *reinterpret_cast<uint4*>(dst_hi) = converted[1];
+}
+
 // Score swizzle (float elements): row bit0 -> column bit4, row bit1 -> column bit3.
 // It preserves QK's 2-float stores and PV's 4-float loads.
 // Named barriers: 1 QK-local; 2/3 S-ready; 4/5 S-free.
@@ -48,9 +71,11 @@ using MicroTransposed =
 // quantization-group size alone does not determine FP32 reduction order.
 // Host validation accepts H=8/16/32/64. FullHeadTiles is selected for H%32==0;
 // the remaining cases contain only whole eight-head PV warps.
-template <bool Mega, int PQuantGroup = 32, bool FullHeadTiles = false, bool Inline = true>
+template <bool Mega, int PQuantGroup = 32, bool FullHeadTiles = false, bool Inline = true,
+          bool ExtraFp4 = false>
 __global__ __launch_bounds__(384, 1) void prefill(Params p) {
   static_assert(PQuantGroup == 32 || PQuantGroup == 64);
+  static_assert(!ExtraFp4 || Inline);
   extern __shared__ __align__(128) unsigned char raw[];
   auto& sm = *reinterpret_cast<Shared*>(raw);
   const int lane = threadIdx.x % 32;
@@ -115,6 +140,24 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         // are copied once per candidate tile; payload slots advance per microtile.
         k_pipeline.producer_acquire(write_state);
         const int stage = write_state.index();
+        if constexpr (ExtraFp4) {
+          if (extra) {
+            uint8_t* dst = sm.k[stage][warp];
+            const int group_base = (micro * 128 + warp * 256) / 32;
+#pragma unroll 1
+            for (int i = lane; i < 64 * 4; i += 32) {
+              const int row = i / 4, step = i % 4;
+              const int id = __shfl_sync(0xffffffff, row < 32 ? id_lo : id_hi, row % 32);
+              load_fp4_group(p, id, group_base + step,
+                             dst + MicroLayout{}(row, step * 32),
+                             dst + MicroLayout{}(row, step * 32 + 16),
+                             sm.k_sf[tile & 1] + row * 16 + group_base + step);
+            }
+            k_pipeline.producer_commit(write_state);
+            ++write_state;
+            continue;
+          }
+        }
         if (micro == 0) {
           int id = warp ? id_hi : id_lo;
           uint8_t* dst = sm.k_sf[tile & 1] + loader_tid * 16;
@@ -170,6 +213,24 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         // Copy the scale tile only on the first microtile, in cache order.
         v_pipeline.producer_acquire(write_state);
         const int stage = write_state.index();
+        if constexpr (ExtraFp4) {
+          if (extra) {
+            uint8_t* dst = sm.v[stage];
+            const int group_base = (micro * 128) / 32;
+#pragma unroll 1
+            for (int i = loader_tid; i < 64 * 4; i += 64) {
+              const int row = i / 4, step = i % 4;
+              const int id = __shfl_sync(0xffffffff, row < 32 ? id_lo : id_hi, row % 32);
+              load_fp4_group(p, id, group_base + step,
+                             dst + MicroLayout{}(row, step * 32),
+                             dst + MicroLayout{}(row, step * 32 + 16),
+                             sm.v_sf[tile & 1] + row * 16 + group_base + step);
+            }
+            v_pipeline.producer_commit(write_state);
+            ++write_state;
+            continue;
+          }
+        }
         if (micro == 0) {
           int id = (warp % 2) ? id_hi : id_lo;
           uint8_t* dst = sm.v_sf[tile & 1] + loader_tid * 16;
@@ -278,7 +339,7 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
       clear(tSrS);
       // Contract the warp's 256 features in eight 32-feature MMA steps.
       // Each READY microtile supplies four steps; release it after the last read.
-      // Capture all scales for this feature half on the first READY microtile.
+      // Capture the scales for each feature half when its microtile is READY.
       auto rKScale = make_tensor<uint32_t>(Shape<_2, _2, _8>{});  // (micro, candidate-pair, N tile)
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
@@ -286,17 +347,13 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         const int stage = read_state.index();
         if (k % 4 == 0) {
           k_pipeline.consumer_wait(read_state);
-          if (k == 0) {
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
+          for (int n = 0; n < 8; ++n) {
 #pragma unroll
-              for (int c = 0; c < 2; ++c) {
-                int candidate = get<1>(tScS(c, 0, n));
-                uint2 packed =
-                    *reinterpret_cast<const uint2*>(sm.k_sf[slot] + candidate * 16 + d0 / 32);
-                rKScale(0, c, n) = packed.x;
-                rKScale(1, c, n) = packed.y;
-              }
+            for (int c = 0; c < 2; ++c) {
+              int candidate = get<1>(tScS(c, 0, n));
+              rKScale(micro, c, n) = *reinterpret_cast<const uint32_t*>(
+                  sm.k_sf[slot] + candidate * 16 + d0 / 32 + micro * 4);
             }
           }
         }

@@ -24,8 +24,12 @@ PrefillLaunchResult dispatch_prefill(const execution::AttentionParams& p,
       return launch(std::integral_constant<ModelType, ModelType::DSV4_1_INLINE>{});
     return launch(std::integral_constant<ModelType, ModelType::DSV4_1>{});
   }
-  // CuTe supports footer pages and flat inline rows with FP8 QK arithmetic.
-  if (is_dsv41(mt) && !m.extra_fp4 &&
+  // Mixed inline Prefill uses the same 32-head CuTe tiling. Decode
+  // and footer mixed pages keep their existing schedules.
+  const bool cute_fp4 = mt == ModelType::DSV4_1_INLINE && m.extra_fp4 &&
+                        plan.implementation == execution::Implementation::MixedCache &&
+                        !p.mega.output;
+  if (is_dsv41(mt) && (!m.extra_fp4 || cute_fp4) &&
       (m.heads % 32 == 0 || plan.implementation == execution::Implementation::Dsv4Fp8Decode) &&
       plan.numeric == execution::NumericRoute::FP8 &&
       (mt == ModelType::DSV4_1 ||
@@ -64,22 +68,25 @@ PrefillLaunchResult dispatch_prefill(const execution::AttentionParams& p,
     a.sm_scale = p.sm_scale;
     a.lse_stride = m.lse_stride;
     a.lse_scale = p.lse_scale;
-    auto launch = [&](auto fused, auto inline_scale, auto full_head_tiles) -> PrefillLaunchResult {
+    auto launch = [&](auto fused, auto inline_scale, auto full_head_tiles, auto extra_fp4) -> PrefillLaunchResult {
       constexpr bool Mega = decltype(fused)::value;
       constexpr bool Inline = decltype(inline_scale)::value;
       constexpr bool FullHeadTiles = decltype(full_head_tiles)::value;
+      constexpr bool ExtraFp4 = decltype(extra_fp4)::value;
       static bool configured[32] = {};
-      auto status = configure_dynamic_smem_per_device(prefill<Mega, 32, FullHeadTiles, Inline>,
+      auto status = configure_dynamic_smem_per_device(prefill<Mega, 32, FullHeadTiles, Inline, ExtraFp4>,
                                                       sizeof(Shared), configured);
       if (status != cudaSuccess) return {status, "configure_dynamic_smem_per_device"};
-      prefill<Mega, 32, FullHeadTiles, Inline>
+      prefill<Mega, 32, FullHeadTiles, Inline, ExtraFp4>
           <<<m.tokens*((m.heads + 31) / 32), 384, sizeof(Shared), stream>>>(a);
       return {cudaGetLastError(), "CuTe sparse prefill"};
     };
     // Decode also supports H=8/16; retain head bounds for their partial tiles.
+    if (cute_fp4) return launch(std::false_type{}, std::true_type{}, std::true_type{},
+                                std::true_type{});
     auto launch_heads = [&](auto fused, auto inline_scale) {
-      return m.heads % 32 == 0 ? launch(fused, inline_scale, std::true_type{})
-                               : launch(fused, inline_scale, std::false_type{});
+      return m.heads % 32 == 0 ? launch(fused, inline_scale, std::true_type{}, std::false_type{})
+                               : launch(fused, inline_scale, std::false_type{}, std::false_type{});
     };
     if (mt == ModelType::DSV4_1_INLINE)
       return p.mega.output ? launch_heads(std::true_type{}, std::true_type{})
