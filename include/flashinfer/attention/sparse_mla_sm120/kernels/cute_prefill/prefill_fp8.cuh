@@ -40,6 +40,50 @@ using MicroLayout =
 using MicroTransposed =
     decltype(composition(Swizzle<3, 4, 3>{}, Layout<Shape<_128, _64>, Stride<_1, _128>>{}));
 
+// E2M1 magnitude codes are ordered numerically. Reducing the codes
+// needs no conversion of the other values before the group maximum is known.
+__device__ __forceinline__ float max_fp4_magnitude(uint32_t a, uint32_t b) {
+  constexpr uint32_t LowNibble = 0x07070707;
+  const auto mags_a = __vmaxu4(a & LowNibble, (a >> 4) & LowNibble);
+  const auto mags_b = __vmaxu4(b & LowNibble, (b >> 4) & LowNibble);
+  const auto lanes = __vmaxu4(mags_a, mags_b);
+  const auto pair = __vmaxu4(lanes, lanes >> 16);
+  const auto code = __vmaxu4(pair, pair >> 8) & 7;
+  return nvfp4::e2m1x2_code_to_float2(static_cast<uint8_t>(code)).x;
+}
+
+__device__ __forceinline__ uint16_t fp4_pair_to_e4m3(uint8_t byte, uint32_t gain) {
+  uint16_t converted;
+  uint32_t input = byte;
+  asm(
+      "{ .reg .b8 packed; .reg .b32 half_pair; "
+      "mov.b32 {packed, _, _, _}, %1; "
+      "cvt.rn.f16x2.e2m1x2 half_pair, packed; "
+      "mul.rn.f16x2 half_pair, half_pair, %2; "
+      "cvt.rn.satfinite.e4m3x2.f16x2 %0, half_pair; }"
+      : "=h"(converted) : "r"(input), "r"(gain));
+  return converted;
+}
+
+__device__ __forceinline__ uint4 fp4_words_to_e4m3(uint32_t a, uint32_t b, float gain) {
+  union {
+    __half2 pair;
+    uint32_t bits;
+  } gain_h = {__float2half2_rn(gain)};
+  const uint32_t words[2] = {a, b};
+  uint32_t out[4];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const uint32_t word = words[i] >> (16 * j);
+      out[2 * i + j] = uint32_t(fp4_pair_to_e4m3(uint8_t(word), gain_h.bits)) |
+                       (uint32_t(fp4_pair_to_e4m3(uint8_t(word >> 8), gain_h.bits)) << 16);
+    }
+  }
+  return make_uint4(out[0], out[1], out[2], out[3]);
+}
+
 // Mixed inline pages expose contiguous 288-byte rows. Convert exactly
 // the active 32-feature group using SG's E2M1/E4M3 to E4M3/UE8M0 rule.
 __device__ __forceinline__ void load_fp4_group(const Params& p, int id, int group,
@@ -55,11 +99,31 @@ __device__ __forceinline__ void load_fp4_group(const Params& p, int id, int grou
   const auto packed = *reinterpret_cast<const uint4*>(row + group * sizeof(uint4));
   const auto scales =
       *reinterpret_cast<const uint16_t*>(row + Format::DATA_BYTES + group * sizeof(uint16_t));
-  alignas(16) uint4 converted[2];
-  requantize_e2m1_e4m3_g16_to_e4m3_ue8m0_g32(
-      packed, scales, reinterpret_cast<uint8_t*>(converted), scale);
-  *reinterpret_cast<uint4*>(dst_lo) = converted[0];
-  *reinterpret_cast<uint4*>(dst_hi) = converted[1];
+  const uint8_t code_lo = scales;
+  const uint8_t code_hi = scales >> 8;
+  const float scale_lo = nvfp4::e4m3_byte_to_float(code_lo);
+  const float scale_hi = nvfp4::e4m3_byte_to_float(code_hi);
+  const float max_lo = max_fp4_magnitude(packed.x, packed.y);
+  const float max_hi = max_fp4_magnitude(packed.z, packed.w);
+  const float amax = fmaxf(max_lo * fabsf(scale_lo), max_hi * fabsf(scale_hi));
+  const int exponent = ceil_log2_positive(fmaxf(__fdiv_rn(amax, 448.f), 1e-4f));
+  const float inverse = exp2f(float(-exponent));
+  // The product of finite E4M3 and E2M1 mantissas is exact in F16.
+  // Keep the scalar route for exceptional scale encodings or an all-zero
+  // half-group with an out-of-range gain.
+  const float gain_lo = scale_lo * inverse;
+  const float gain_hi = scale_hi * inverse;
+  if (fabsf(gain_lo) <= 65504.f && fabsf(gain_hi) <= 65504.f) {
+    *scale = static_cast<uint8_t>(exponent + 127);
+    *reinterpret_cast<uint4*>(dst_lo) = fp4_words_to_e4m3(packed.x, packed.y, gain_lo);
+    *reinterpret_cast<uint4*>(dst_hi) = fp4_words_to_e4m3(packed.z, packed.w, gain_hi);
+  } else {
+    alignas(16) uint4 converted[2];
+    requantize_e2m1_e4m3_g16_to_e4m3_ue8m0_g32(
+        packed, scales, reinterpret_cast<uint8_t*>(converted), scale);
+    *reinterpret_cast<uint4*>(dst_lo) = converted[0];
+    *reinterpret_cast<uint4*>(dst_hi) = converted[1];
+  }
 }
 
 // Score swizzle (float elements): row bit0 -> column bit4, row bit1 -> column bit3.
