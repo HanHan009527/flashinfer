@@ -23,13 +23,23 @@ namespace flashinfer::sparse_mla_sm120::cute_prefill::integrated {
 using Params = PagedParams;
 enum class Role { load_k, load_v, mma_qk, mma_pv };
 using Pipeline = cutlass::PipelineAsync<3>;
+using SharedKvPipeline = cutlass::PipelineAsync<2>;
 struct alignas(128) Shared {
-  uint8_t k[3][2][64 * 128];  // (stage, feature-half, candidate, feature)
-  uint8_t v[3][64 * 128];     // (stage, candidate, feature)
+  union {
+    struct {
+      uint8_t k[3][2][64 * 128];  // (stage, feature-half, candidate, feature)
+      uint8_t v[3][64 * 128];     // (stage, candidate, feature)
+    } split;
+    uint8_t kv[2][4][64 * 128];  // (tile, feature quarter, candidate, feature)
+  } data;
   uint8_t k_sf[2][64 * 16];   // (tile parity, candidate, 32-feature scale group)
   uint8_t v_sf[2][64 * 16];   // Same (candidate, feature-group) layout as the cache.
   float scores[2][32 * 64];   // (tile parity, head, candidate), swizzled below.
-  Pipeline::SharedStorage k_pipeline, v_pipeline;
+  union {
+    Pipeline::SharedStorage split;
+    SharedKvPipeline::SharedStorage shared;
+  } k_pipeline;
+  Pipeline::SharedStorage v_pipeline;
 };
 static_assert(sizeof(Shared) == 94336);
 // K and V use three ring slots independently of the feature-loop extent.
@@ -149,19 +159,34 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
                     : wg == 1  ? Role::mma_pv
                     : warp < 2 ? Role::load_k
                                : Role::load_v;
-  Pipeline::Params k_params, v_params;
-  k_params.producer_arv_count = v_params.producer_arv_count = 64;
+  using KPipeline = std::conditional_t<ExtraFp4, SharedKvPipeline, Pipeline>;
+  const bool loader = role == Role::load_k || role == Role::load_v;
+  typename KPipeline::Params k_params;
+  Pipeline::Params v_params;
+  k_params.producer_arv_count = ExtraFp4 ? 128 : 64;
+  v_params.producer_arv_count = 64;
   k_params.consumer_arv_count = v_params.consumer_arv_count = 128;
   k_params.dst_blockid = v_params.dst_blockid = 0;
-  k_params.role = role == Role::mma_qk
-                      ? Pipeline::ThreadCategory::Consumer
-                      : (role == Role::load_k ? Pipeline::ThreadCategory::Producer
-                                              : Pipeline::ThreadCategory::NonParticipant);
+  if constexpr (ExtraFp4) {
+    k_params.role = loader ? KPipeline::ThreadCategory::Producer
+                           : KPipeline::ThreadCategory::Consumer;
+  } else {
+    k_params.role = role == Role::mma_qk
+                        ? KPipeline::ThreadCategory::Consumer
+                        : (role == Role::load_k ? KPipeline::ThreadCategory::Producer
+                                                : KPipeline::ThreadCategory::NonParticipant);
+  }
   v_params.role = role == Role::mma_pv
                       ? Pipeline::ThreadCategory::Consumer
                       : (role == Role::load_v ? Pipeline::ThreadCategory::Producer
                                               : Pipeline::ThreadCategory::NonParticipant);
-  Pipeline k_pipeline(sm.k_pipeline, k_params);
+  auto& k_storage = [&]() -> typename KPipeline::SharedStorage& {
+    if constexpr (ExtraFp4)
+      return sm.k_pipeline.shared;
+    else
+      return sm.k_pipeline.split;
+  }();
+  KPipeline k_pipeline(k_storage, k_params);
   Pipeline v_pipeline(sm.v_pipeline, v_params);
   __syncthreads();
   // Traverse the main selection, then the extra selection; each has its own
@@ -181,12 +206,70 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
   // before its two-warp K and V roles diverge.
   if (wg == 2) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
 
+  if constexpr (ExtraFp4) {
+    if (loader) {
+      // QK waits for the entire tile before publishing scores. PV consumes the
+      // same swizzled bytes and is the sole releaser after its final feature.
+      auto write_state = cutlass::make_producer_start_state<KPipeline>();
+      const int loader_tid = threadIdx.x % 128;
+      for (int tile = 0; tile < tiles; ++tile) {
+        const bool extra = tile >= main_tiles;
+        const int tile_start = (extra ? tile - main_tiles : tile) * 64;
+        const int length = extra ? extra_len : main_len;
+        const int width = extra ? p.extra_topk : p.topk;
+        const int* ids = (extra ? p.extra_indices : p.indices) + size_t(token) * width;
+        const int id_lo = tile_start + lane < length ? ids[tile_start + lane] : -1;
+        const int id_hi = tile_start + lane + 32 < length ? ids[tile_start + lane + 32] : -1;
+        k_pipeline.producer_acquire(write_state);
+        const int stage = write_state.index();
+        uint8_t* scales = sm.k_sf[stage];
+        if (extra) {
+#pragma unroll 1
+          for (int i = loader_tid; i < 64 * 16; i += 128) {
+            const int row = i / 16, group = i % 16, d = (group % 4) * 32;
+            const int id = __shfl_sync(0xffffffff, row < 32 ? id_lo : id_hi, row % 32);
+            auto* dst = sm.data.kv[stage][group / 4];
+            load_fp4_group(p, id, group, dst + MicroLayout{}(row, d),
+                           dst + MicroLayout{}(row, d + 16), scales + row * 16 + group);
+          }
+          k_pipeline.producer_commit(write_state);
+        } else {
+          if (loader_tid < 64) {
+            const int id = loader_tid < 32 ? id_lo : id_hi;
+            const auto address = static_cast<uint32_t>(__cvta_generic_to_shared(scales + loader_tid * 16));
+            const auto* src = cache_row<Inline, true>(p, false, id);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address), "l"(src),
+                         "r"(id >= 0 ? 16 : 0) : "memory");
+          }
+#pragma unroll 1
+          for (int i = loader_tid; i < 64 * 32; i += 128) {
+            const int row = i / 32, chunk = i % 32;
+            const int id = __shfl_sync(0xffffffff, row < 32 ? id_lo : id_hi, row % 32);
+            const auto* src = cache_row<Inline, false>(p, false, id) + chunk * 16;
+            auto* dst = sm.data.kv[stage][chunk / 8] + MicroLayout{}(row, (chunk % 8) * 16);
+            const auto address = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address), "l"(src),
+                         "r"(id >= 0 ? 16 : 0) : "memory");
+          }
+          k_pipeline.producer_commit(write_state, [](uint64_t const* barrier) {
+            unsigned address = __shfl_sync(0xffffffff, cute::cast_smem_ptr_to_uint(barrier), 0);
+            cutlass::arch::cpasync_barrier_arrive(
+                reinterpret_cast<uint64_t const*>(__cvta_shared_to_generic(address)));
+          });
+        }
+        ++write_state;
+      }
+      k_pipeline.producer_tail(write_state);
+      return;
+    }
+  }
+
   if (role == Role::load_k) {
     // Phase 1a — K loader: WG2, warps 0/1.
     // Warp 0: K[0:64,   0:256]; warp 1: K[0:64, 256:512].
     // Each warp copies two 128-feature microtiles per candidate tile. Both
     // halves share one K pipeline state; K advances independently of V.
-    auto write_state = cutlass::make_producer_start_state<Pipeline>();
+    auto write_state = cutlass::make_producer_start_state<KPipeline>();
     const int loader_tid = threadIdx.x % 64;
 #pragma unroll 1
     for (int tile = 0; tile < tiles; ++tile) {
@@ -204,24 +287,6 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         // are copied once per candidate tile; payload slots advance per microtile.
         k_pipeline.producer_acquire(write_state);
         const int stage = write_state.index();
-        if constexpr (ExtraFp4) {
-          if (extra) {
-            uint8_t* dst = sm.k[stage][warp];
-            const int group_base = (micro * 128 + warp * 256) / 32;
-#pragma unroll 1
-            for (int i = lane; i < 64 * 4; i += 32) {
-              const int row = i / 4, step = i % 4;
-              const int id = __shfl_sync(0xffffffff, row < 32 ? id_lo : id_hi, row % 32);
-              load_fp4_group(p, id, group_base + step,
-                             dst + MicroLayout{}(row, step * 32),
-                             dst + MicroLayout{}(row, step * 32 + 16),
-                             sm.k_sf[tile & 1] + row * 16 + group_base + step);
-            }
-            k_pipeline.producer_commit(write_state);
-            ++write_state;
-            continue;
-          }
-        }
         if (micro == 0) {
           int id = warp ? id_hi : id_lo;
           uint8_t* dst = sm.k_sf[tile & 1] + loader_tid * 16;
@@ -231,7 +296,7 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
                        "r"(id >= 0 ? 16 : 0)
                        : "memory");
         }
-        uint8_t* dst = sm.k[stage][warp];
+        uint8_t* dst = sm.data.split.k[stage][warp];
         const int feature_base = micro * 128 + warp * 256;
 #pragma unroll 1
         for (int i = lane; i < 64 * 8; i += 32) {
@@ -277,24 +342,6 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         // Copy the scale tile only on the first microtile, in cache order.
         v_pipeline.producer_acquire(write_state);
         const int stage = write_state.index();
-        if constexpr (ExtraFp4) {
-          if (extra) {
-            uint8_t* dst = sm.v[stage];
-            const int group_base = (micro * 128) / 32;
-#pragma unroll 1
-            for (int i = loader_tid; i < 64 * 4; i += 64) {
-              const int row = i / 4, step = i % 4;
-              const int id = __shfl_sync(0xffffffff, row < 32 ? id_lo : id_hi, row % 32);
-              load_fp4_group(p, id, group_base + step,
-                             dst + MicroLayout{}(row, step * 32),
-                             dst + MicroLayout{}(row, step * 32 + 16),
-                             sm.v_sf[tile & 1] + row * 16 + group_base + step);
-            }
-            v_pipeline.producer_commit(write_state);
-            ++write_state;
-            continue;
-          }
-        }
         if (micro == 0) {
           int id = (warp % 2) ? id_hi : id_lo;
           uint8_t* dst = sm.v_sf[tile & 1] + loader_tid * 16;
@@ -304,7 +351,7 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
                        "r"(id >= 0 ? 16 : 0)
                        : "memory");
         }
-        uint8_t* dst = sm.v[stage];
+        uint8_t* dst = sm.data.split.v[stage];
         const int feature_base = micro * 128;
 #pragma unroll 1
         for (int i = loader_tid; i < 64 * 8; i += 64) {
@@ -390,7 +437,7 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
     auto tScS = thr_mma.partition_C(cS);
     auto tSrS = thr_mma.partition_fragment_C(cS);
 
-    Pipeline::PipelineState read_state;
+    typename KPipeline::PipelineState read_state;
     for (int tile = 0; tile < tiles; ++tile) {
       const int slot = tile & 1;
       // Reuse a score slot only after PV has copied its previous contents.
@@ -410,19 +457,29 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         const int micro = k / 4;
         const int stage = read_state.index();
         if (k % 4 == 0) {
-          k_pipeline.consumer_wait(read_state);
+          if constexpr (ExtraFp4) {
+            if (k == 0) k_pipeline.consumer_wait(read_state);
+          } else {
+            k_pipeline.consumer_wait(read_state);
+          }
+          if (k == 0) {
+            const uint8_t* scales = sm.k_sf[ExtraFp4 ? stage : slot];
 #pragma unroll
-          for (int n = 0; n < 8; ++n) {
+            for (int n = 0; n < 8; ++n) {
 #pragma unroll
-            for (int c = 0; c < 2; ++c) {
-              int candidate = get<1>(tScS(c, 0, n));
-              rKScale(micro, c, n) = *reinterpret_cast<const uint32_t*>(
-                  sm.k_sf[slot] + candidate * 16 + d0 / 32 + micro * 4);
+              for (int c = 0; c < 2; ++c) {
+                const int candidate = get<1>(tScS(c, 0, n));
+                const uint2 packed =
+                    *reinterpret_cast<const uint2*>(scales + candidate * 16 + d0 / 32);
+                rKScale(0, c, n) = packed.x;
+                rKScale(1, c, n) = packed.y;
+              }
             }
           }
         }
-        auto sK =
-            make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.k[stage][warp / 2])), MicroLayout{});
+        auto* kv = ExtraFp4 ? sm.data.kv[stage][(warp / 2) * 2 + micro]
+                            : sm.data.split.k[stage][warp / 2];
+        auto sK = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(kv)), MicroLayout{});
         auto sKTile = local_tile(sK, Shape<_64, _32>{}, make_coord(_0{}, k % 4));
         auto tSrK = make_tensor<E4>(Shape<Shape<_4, _2>, _8, _1>{});
         auto rPartial = thr_mma.partition_fragment_C(cS);
@@ -445,11 +502,14 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
             tSrS(v, 0, n) += rPartial(v, 0, n) * scale;
           }
         }
-        if (k % 4 == 3) {
-          k_pipeline.consumer_release(read_state);
-          ++read_state;
+        if constexpr (!ExtraFp4) {
+          if (k % 4 == 3) {
+            k_pipeline.consumer_release(read_state);
+            ++read_state;
+          }
         }
       }
+      if constexpr (ExtraFp4) ++read_state;
       // Combine feature halves: warps 0/1 store their partial scores; warps 2/3
       // add the other half, apply attention scaling and mask invalid candidates.
       // Publish S-ready only after all 512 features have contributed.
@@ -507,6 +567,7 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
     float row_m = -INFINITY, row_l = 0.f;
     const int own_head = lane / 4;
     Pipeline::PipelineState read_state;
+    typename KPipeline::PipelineState shared_state;
     for (int tile = 0; tile < tiles; ++tile) {
       int slot = tile & 1;
       // Acquire S-ready, copy the score tile to registers, then return S-free.
@@ -553,16 +614,21 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
 #pragma unroll
       for (int group = 0; group < 16; ++group) {
         const int micro = group / 4;
-        const int stage = read_state.index();
+        const int stage = ExtraFp4 ? shared_state.index() : read_state.index();
         if (group % 4 == 0) {
-          v_pipeline.consumer_wait(read_state);
+          if constexpr (ExtraFp4) {
+            if (group == 0) k_pipeline.consumer_wait(shared_state);
+          } else {
+            v_pipeline.consumer_wait(read_state);
+          }
+          const auto* scales = ExtraFp4 ? sm.k_sf[stage] : sm.v_sf[slot];
 #pragma unroll
           for (int k = 0; k < 2; ++k) {
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
               int n = get<1>(tPcP(v, 0, k));
               rVScale(v, k) =
-                  *reinterpret_cast<const uint32_t*>(sm.v_sf[slot] + n * 16 + micro * 4);
+                  *reinterpret_cast<const uint32_t*>(scales + n * 16 + micro * 4);
             }
           }
         }
@@ -600,8 +666,8 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
                 cvt_e4m3x4(rScaled(i * 4, 0, k) / scale, rScaled(i * 4 + 1, 0, k) / scale,
                            rScaled(i * 4 + 2, 0, k) / scale, rScaled(i * 4 + 3, 0, k) / scale);
         }
-        auto sVStage =
-            make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.v[stage])), MicroTransposed{});
+        auto* kv = ExtraFp4 ? sm.data.kv[stage][micro] : sm.data.split.v[stage];
+        auto sVStage = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(kv)), MicroTransposed{});
         auto sV = local_tile(sVStage, Shape<_32, _64>{}, make_coord(group % 4, _0{}));
         auto rV = thr_mma.partition_fragment_A(sV);
         auto tiled_copy = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
@@ -625,7 +691,12 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
               rO(v, group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 == 0 ? scale0 : scale1);
           }
         }
-        if (group % 4 == 3) {
+        if constexpr (ExtraFp4) {
+          if (group == 15) {
+            k_pipeline.consumer_release(shared_state);
+            ++shared_state;
+          }
+        } else if (group % 4 == 3) {
           v_pipeline.consumer_release(read_state);
           ++read_state;
         }
