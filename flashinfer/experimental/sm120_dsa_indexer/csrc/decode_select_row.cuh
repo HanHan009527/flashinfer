@@ -50,6 +50,7 @@ struct SelParams {
   const int32_t* cand;
   int cand_stride;
   int cand_shift;
+  const int32_t* candidate_context_len;  // causal length before candidate compaction
 };
 
 struct RowSelShared {
@@ -113,7 +114,7 @@ __device__ __forceinline__ uint32_t rowsel_excl_sum(uint32_t v, uint32_t* wsum, 
 
 // The bin of hist[nb] holding the want-th key from the top:
 // cut = (bin, keys above it, keys in it). Thread t owns bins [4t, 4t + 4).
-__device__ __forceinline__ void rowsel_cut(RowSelShared* sh, int nb, int want) {
+__device__ __forceinline__ uint32_t rowsel_cut(RowSelShared* sh, int nb, int want) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   uint4 hv = make_uint4(0u, 0u, 0u, 0u);
   if (tid * 4 < nb) hv = reinterpret_cast<const uint4*>(sh->hist)[tid];
@@ -144,6 +145,7 @@ __device__ __forceinline__ void rowsel_cut(RowSelShared* sh, int nb, int want) {
     }
   }
   __syncthreads();
+  return total;
 }
 
 // Exact selection of the `rest` largest active keys by radix passes of 12, 12
@@ -247,7 +249,7 @@ __device__ __noinline__ void rowsel_list_radix(RowSelShared* sh, int c, uint32_t
 
 // A cut bin with more keys than the list holds: radix passes over its keys,
 // read again.
-template <int kVecs>
+template <int kVecs, bool kFiniteOnly>
 __device__ __noinline__ void rowsel_overflow(RowSelShared* sh, const float* src, int len, float lo,
                                              float hi, uint32_t above, int want, int32_t* out_i,
                                              float* out_s) {
@@ -263,7 +265,8 @@ __device__ __noinline__ void rowsel_overflow(RowSelShared* sh, const float* src,
     const float y[4] = {f.x, f.y, f.z, f.w};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      act[v * 4 + j] = base + j < len && y[j] >= lo && !(y[j] >= hi);
+      act[v * 4 + j] =
+          base + j < len && (!kFiniteOnly || isfinite(y[j])) && y[j] >= lo && !(y[j] >= hi);
       k[v * 4 + j] = score_order(y[j]);
       ids[v * 4 + j] = base + j;
     }
@@ -272,31 +275,61 @@ __device__ __noinline__ void rowsel_overflow(RowSelShared* sh, const float* src,
 }
 
 // A row of len (top_k, kVecs * 4096] keys, kVecs float4 a thread.
-template <int kVecs>
+template <int kVecs, bool kFiniteOnly>
 __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, int len, int top_k,
                                            int32_t* out_i, float* out_s) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  // Keys past the row read as -inf, below every cut (the row has more than
-  // top_k keys), so no loop masks them.
+  // Non-finite candidates and padding do not enter the finite-only histogram.
   float x[kVecs][4];
 #pragma unroll
   for (int v = 0; v < kVecs; ++v) {
     const int base = (tid + v * kSelThreads) * 4;
     float4 f = make_float4(0.f, 0.f, 0.f, 0.f);
     if (base < len) f = __ldcg(reinterpret_cast<const float4*>(src + base));
-    const float ninf = -__int_as_float(0x7f800000);
-    x[v][0] = base + 0 < len ? f.x : ninf;
-    x[v][1] = base + 1 < len ? f.y : ninf;
-    x[v][2] = base + 2 < len ? f.z : ninf;
-    x[v][3] = base + 3 < len ? f.w : ninf;
+    const float missing = __int_as_float(kFiniteOnly ? 0x7fc00000 : 0xff800000);
+    const float values[4] = {f.x, f.y, f.z, f.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float score = values[j];
+      x[v][j] = base + j < len && (!kFiniteOnly || isfinite(score)) ? score : missing;
+    }
   }
   __syncthreads();
 #pragma unroll
   for (int v = 0; v < kVecs; ++v)
 #pragma unroll
-    for (int j = 0; j < 4; ++j) atomicAdd(&sh.hist[rowsel_bin(x[v][j])], 1u);
+    for (int j = 0; j < 4; ++j) {
+      if (!kFiniteOnly || isfinite(x[v][j])) atomicAdd(&sh.hist[rowsel_bin(x[v][j])], 1u);
+    }
   __syncthreads();
-  rowsel_cut(&sh, 4096, top_k);
+  const uint32_t total = rowsel_cut(&sh, 4096, top_k);
+  if constexpr (kFiniteOnly) {
+    if (total < static_cast<uint32_t>(top_k)) {
+      // No cutoff exists. Emit only finite candidates and pad the missing keys.
+      unsigned count = 0;
+#pragma unroll
+      for (int v = 0; v < kVecs; ++v)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) count += isfinite(x[v][j]);
+      uint32_t finite_count;
+      unsigned offset = rowsel_excl_sum(count, sh.wsum, finite_count);
+#pragma unroll
+      for (int v = 0; v < kVecs; ++v)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (isfinite(x[v][j])) {
+            out_i[offset] = (tid + v * kSelThreads) * 4 + j;
+            if (out_s) out_s[offset] = x[v][j];
+            ++offset;
+          }
+        }
+      for (int i = finite_count + tid; i < top_k; i += kSelThreads) {
+        out_i[i] = -1;
+        if (out_s) out_s[i] = -__int_as_float(0x7f800000);
+      }
+      return;
+    }
+  }
   const uint32_t cut = sh.cut[0], above = sh.cut[1], in_cut = sh.cut[2];
   const int want = top_k - static_cast<int>(above);
   const float lo = rowsel_bin_lo(cut), hi = rowsel_bin_lo(cut + 1u);
@@ -445,12 +478,12 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
     return;
   }
   __syncthreads();  // the staged writes share the histogram's space
-  rowsel_overflow<kVecs>(&sh, src, len, lo, hi, above, want, out_i, out_s);
+  rowsel_overflow<kVecs, kFiniteOnly>(&sh, src, len, lo, hi, above, want, out_i, out_s);
 }
 
 // Row `row` if it has at most kRowSelKeys keys; a longer row's CTA exits
 // before the dependency wait, freeing its SM for the long rows' CTAs.
-template <bool kDrop>
+template <bool kDrop, bool kFiniteOnly = false>
 __device__ __forceinline__ void rowsel_body(const SelParams& p, RowSelShared& sh, int row) {
   const int tid = threadIdx.x;
 #pragma unroll
@@ -463,17 +496,17 @@ __device__ __forceinline__ void rowsel_body(const SelParams& p, RowSelShared& sh
   float* out_s = p.scores ? p.scores + static_cast<int64_t>(row) * top_k : nullptr;
   const float* src = p.logits + static_cast<int64_t>(row) * p.stride;
   asm volatile("griddepcontrol.wait;" ::: "memory");
-  if (len <= top_k) {
+  if (len <= top_k && (!kFiniteOnly || __ldg(p.candidate_context_len + row) <= top_k)) {
     for (int i = tid; i < top_k; i += kSelThreads) {
       out_i[i] = i < len ? i : -1;
       if (out_s) out_s[i] = i < len ? src[i] : -__int_as_float(0x7f800000);
     }
   } else if (len <= 4 * kSelThreads) {
-    rowsel_row<1>(sh, src, len, top_k, out_i, out_s);
+    rowsel_row<1, kFiniteOnly>(sh, src, len, top_k, out_i, out_s);
   } else if (len <= 8 * kSelThreads) {
-    rowsel_row<2>(sh, src, len, top_k, out_i, out_s);
+    rowsel_row<2, kFiniteOnly>(sh, src, len, top_k, out_i, out_s);
   } else {
-    rowsel_row<4>(sh, src, len, top_k, out_i, out_s);
+    rowsel_row<4, kFiniteOnly>(sh, src, len, top_k, out_i, out_s);
   }
   if (p.cand != nullptr) {
     // The selection's writes, made by any thread, are visible after the

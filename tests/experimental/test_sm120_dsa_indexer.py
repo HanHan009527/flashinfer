@@ -699,6 +699,64 @@ def _check_decode(idx, sc, q, w, ctx, paged, top_k):
             _check_row(idx[r], sc[r], full[j, :n], top_k, False, f"request {b} row {j}")
 
 
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_paged_prefill_candidates_use_finite_scores(enable_pdl):
+    from flashinfer.experimental.sm120_dsa_indexer import _api
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(29191)
+    lens = [9001, 7007, 6005, 5003, 11, 0, 8999, 5000]
+    rows, heads, top_k, page_rows = len(lens), 32, 512, 128
+    paged = _Paged(True, rows, max(lens), page_rows, gen, dev)
+    q, w, ctx = _decode_inputs(True, rows, 1, heads, lens, gen, dev)
+    w[0].zero_()
+    w[1].fill_(torch.nan)
+    w[2].fill_(torch.inf)
+    w[3].fill_(-torch.inf)
+    blocks = torch.arange(1126, device=dev, dtype=torch.int32).flip(0)
+    candidates = blocks.expand(rows, -1).contiguous()
+    candidates[-1].fill_(-1)
+    candidates[-1, :2] = 5  # A duplicate block contributes only its eight keys.
+    ids = torch.full((rows, top_k), -99, dtype=torch.int32, device=dev)
+    scores = torch.empty_like(ids, dtype=torch.float32)
+    _api._module().run_prefill_candidates(
+        q.data.reshape(rows, heads, -1),
+        paged.cache.flatten(1),
+        w,
+        ctx.flatten(),
+        paged.table,
+        page_rows,
+        1,
+        1,
+        top_k,
+        max(lens),
+        q.scale.reshape(rows, heads),
+        ids,
+        scores,
+        torch.empty(rows, 9008, dtype=torch.float32, device=dev),
+        None,
+        enable_pdl and _api.device_support_pdl(dev),
+        candidates,
+        3,
+        torch.empty_like(candidates),
+        torch.empty_like(ctx.flatten()),
+        None,
+        None,
+        None,
+        None,
+    )
+
+    assert torch.equal(ids[0].sort().values, torch.arange(9001 - top_k, 9001, device=dev))
+    assert (ids[1:4] == -1).all()
+    assert torch.equal(ids[4, :11], torch.arange(11, device=dev))
+    assert (ids[4, 11:] == -1).all()
+    assert (ids[5] == -1).all()
+    expected = _scores(q.value[6], w[6:7], paged.request_keys(6, lens[6]))[0]
+    _check_row(ids[6], scores[6], expected, top_k, False, "finite shortlist")
+    assert torch.equal(ids[-1, :8].sort().values, torch.arange(40, 48, device=dev))
+    assert (ids[-1, 8:] == -1).all()
+
+
 # (heads, top_k) as served: 64 heads keep 512, 32 heads 2048.
 _HK = [(64, 512), (32, 2048)]
 

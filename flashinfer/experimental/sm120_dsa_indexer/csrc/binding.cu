@@ -591,6 +591,7 @@ void launch_scan(Kernel kernel, const ScanParams& p, const void* q, const void* 
 // of 4) and blk_len [num_rows] int32 are scratch, and blk_long_ws (when the
 // bound has more than kRowSelKeys blocks) the block rows' selection state,
 // like long_ws.
+template <bool kFiniteCandidates = false>
 void RunDecode(TensorView q, TensorView kv, TensorView w, TensorView row_len,
                TensorView block_table, int64_t page_rows, int64_t unit_rows, int64_t units_per_req,
                int64_t top_k, int64_t max_context_len, Optional<TensorView> q_sf,
@@ -649,6 +650,9 @@ void RunDecode(TensorView q, TensorView kv, TensorView w, TensorView row_len,
   const bool cand = cand_blocks.has_value();
   const bool source = cand_out.has_value();
   TVM_FFI_ICHECK(!(cand && source)) << "a row takes candidate blocks or publishes them, not both";
+  if constexpr (kFiniteCandidates) {
+    TVM_FFI_ICHECK(cand && fp4) << "finite candidate selection requires paged MXFP4 input";
+  }
   int num_cands = 0;
   // The scan's rows: the keys, or in candidate mode the virtual rows.
   int64_t scan_len = max_context_len;
@@ -824,9 +828,13 @@ void RunDecode(TensorView q, TensorView kv, TensorView w, TensorView row_len,
   sp.cand = p.cand;
   sp.cand_stride = p.cand_stride;
   sp.cand_shift = p.cand_shift;
+  if constexpr (kFiniteCandidates) {
+    TVM_FFI_ICHECK(!may_long) << "finite candidate selection requires short virtual rows";
+    sp.candidate_context_len = ptr<const int32_t>(row_len);
+  }
   // A CTA a row, then (where a row may be long) one wave for the long rows.
-  launch_ex(keep ? select_kernel<true> : select_kernel<false>, num_rows + (may_long ? S : 0),
-            kSelThreads, 0, stream, enable_pdl, false, sp);
+  launch_ex(keep ? select_kernel<true, kFiniteCandidates> : select_kernel<false, kFiniteCandidates>,
+            num_rows + (may_long ? S : 0), kSelThreads, 0, stream, enable_pdl, false, sp);
   check_launch("decode select");
   if (source) {
     // The block rows, ranked like key rows: their ids are block ids.
@@ -852,6 +860,8 @@ int64_t DecodeRowSelKeys() { return kRowSelKeys; }
 }  // namespace flashinfer::sm120_dsa_indexer
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, flashinfer::sm120_dsa_indexer::Run);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_decode, flashinfer::sm120_dsa_indexer::RunDecode);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_decode, flashinfer::sm120_dsa_indexer::RunDecode<false>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_prefill_candidates,
+                              flashinfer::sm120_dsa_indexer::RunDecode<true>);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_long_words, flashinfer::sm120_dsa_indexer::DecodeLongWords);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_row_sel_keys, flashinfer::sm120_dsa_indexer::DecodeRowSelKeys);
